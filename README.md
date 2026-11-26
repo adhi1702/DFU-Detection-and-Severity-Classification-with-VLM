@@ -96,6 +96,7 @@ Since no severity labels existed, an unsupervised feature-based approach grades 
 | Model | EfficientNetV2-S (PyTorch) |
 | Augmentation | Albumentations |
 | Backend | FastAPI + Uvicorn |
+| SQL Agent | LangGraph `StateGraph` + LangChain Groq |
 | Frontend | React 18 + Vite |
 | Database | MySQL 8.0 |
 | Clinical AI | Groq-hosted GPT-OSS 120B by default (`GROQ_MODEL` can override) |
@@ -103,9 +104,13 @@ Since no severity labels existed, an unsupervised feature-based approach grades 
 
 ### Read-only SQL assistant setup
 
-The dashboard data assistant uses the Groq key already configured in `backend/.env`, plus a separate MySQL account. Set `DB_USER` and `DB_PASSWORD` in that file for an account with `SELECT` access only to the application database. Do not reuse the application's regular database credentials for AI-generated queries.
+The dashboard data assistant is a custom LangGraph `StateGraph` agent. Its nodes understand the question, inspect the live MySQL schema, generate SQL, validate it, execute it, retry correctable SQL errors (up to two times), and form the final answer. `InMemorySaver` checkpoints conversation state by a frontend-generated thread ID. Checkpoints are in process memory and are cleared when the backend restarts.
+
+Install the backend dependencies with `pip install -r requirements.txt`. The assistant uses the Groq key already configured in `backend/.env` plus a separate MySQL account. Set `DB_USER` and `DB_PASSWORD` in that file for an account with `SELECT` access only to the application database. Keep `DB_USER` and `DB_PASSWORD` for the app's normal prediction writes; do not reuse them for agent queries.
 
 The default Groq model is `openai/gpt-oss-120b`. Set `GROQ_MODEL` in `backend/.env` to another model ID enabled for your Groq account if needed.
+
+Run the mocked backend agent tests with `pip install -r requirements-dev.txt` followed by `python -m pytest backend/tests` from the repository root.
 
 For example, create a dedicated account in MySQL and grant it read access to the configured database (replace the placeholders with your database name, username, and a strong password):
 
@@ -114,7 +119,7 @@ CREATE USER 'podoscan_reader'@'localhost' IDENTIFIED BY '<strong-password>';
 GRANT SELECT ON `<database-name>`.* TO 'podoscan_reader'@'localhost';
 ```
 
-For deployments where the backend connects from another host, change the MySQL account host to the backend's source host or an appropriately restricted network range. The assistant accepts only a single `SELECT` query, rejects known mutation and locking statements, limits results to 100 rows, and omits image payload columns from its schema context. MySQL grants remain the primary protection against writes.
+For deployments where the backend connects from another host, change the MySQL account host to the backend's source host or an appropriately restricted network range. The assistant accepts only a single `SELECT` query, rejects known mutation and locking statements, applies connection and result limits, and omits image payload columns from its schema context. MySQL grants remain the primary protection against writes.
 
 ---
 

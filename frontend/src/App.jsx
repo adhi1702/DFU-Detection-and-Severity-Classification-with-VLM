@@ -327,6 +327,7 @@ function SQLAssistantDrawer({ open, onClose }) {
   const [messages, setMessages] = useState([])
   const [input, setInput] = useState("")
   const [busy, setBusy] = useState(false)
+  const [threadId] = useState(() => globalThis.crypto?.randomUUID?.() || `sql-${Date.now()}-${Math.random().toString(36).slice(2)}`)
   const bottomRef = useRef(null)
 
   useEffect(() => {
@@ -349,7 +350,7 @@ function SQLAssistantDrawer({ open, onClose }) {
       const response = await fetch(`${API}/sql-chat`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ messages: history }),
+        body: JSON.stringify({ messages: history, thread_id: threadId }),
       })
       const payload = await response.json()
       if (!response.ok) throw new Error(payload.detail || "The assistant could not answer.")

@@ -10,3 +10,5 @@ numpy>=1.24.0
 opencv-python
 mysql-connector-python
 pydantic
+langgraph>=1.0.0,<2.0.0
+langchain-groq>=1.0.0,<2.0.0
