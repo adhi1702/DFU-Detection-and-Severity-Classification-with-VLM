@@ -1,6 +1,6 @@
 from groq import Groq
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, File, UploadFile
+from fastapi import FastAPI, File, UploadFile, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 import torch
@@ -17,15 +17,25 @@ from mysql.connector import Error
 import io
 import base64
 import os
+import logging
+from pathlib import Path
 from datetime import datetime
 from pydantic import BaseModel
 from typing import Optional
 from dotenv import load_dotenv
+from uuid import uuid4
 
-load_dotenv()
+logger = logging.getLogger(__name__)
+
+load_dotenv(Path(__file__).resolve().parent / ".env")
+
+if __package__:
+    from .agent.graph import sql_agent
+else:
+    from agent.graph import sql_agent
 
 # ─── CONFIG ───────────────────────────────────────────────
-WEIGHTS_PATH       = "../outputs/best_model.pth"
+WEIGHTS_PATH       = Path(__file__).resolve().parent.parent / "outputs" / "best_model.pth"
 CLASSES            = ["non_ulcer", "ulcer"]
 IMG_SIZE           = 224
 DEVICE             = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -42,6 +52,9 @@ DB_CONFIG = {
 
 # ─── Groq CLIENT ──────────────────────────────────────────
 GROQ_API_KEY  = os.getenv("GROQ_API_KEY")
+if not GROQ_API_KEY:
+    raise RuntimeError("GROQ_API_KEY is missing. Set it in backend/.env or the environment.")
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 groq_client   = Groq(api_key=GROQ_API_KEY)
 
 # ─── Database ─────────────────────────────────────────────
@@ -110,6 +123,12 @@ class DFUModel(nn.Module):
 
 
 def load_model():
+    if not WEIGHTS_PATH.is_file():
+        raise FileNotFoundError(
+            f"Model weights not found at {WEIGHTS_PATH}. "
+            "Add the trained best_model.pth checkpoint to the repository's outputs/ folder."
+        )
+
     model = DFUModel().to(DEVICE)
     model.load_state_dict(torch.load(WEIGHTS_PATH, map_location=DEVICE))
     model.eval()
@@ -422,6 +441,67 @@ class ChatRequest(BaseModel):
     image_base64    : Optional[str]  = None
 
 
+# The SQL assistant uses a separate database account. Configure DB_USER and
+# DB_PASSWORD with SELECT-only grants; the application's normal DB account
+# must never be used for AI-generated statements.
+class SQLChatRequest(BaseModel):
+    messages: list[ChatMessage]
+    thread_id: Optional[str] = None
+
+
+@app.post("/sql-chat")
+def sql_chat(req: SQLChatRequest):
+    if not req.messages:
+        raise HTTPException(status_code=400, detail="Enter a question first.")
+    question = req.messages[-1].content.strip()
+    if req.messages[-1].role != "user" or any(m.role not in {"user", "assistant"} for m in req.messages):
+        raise HTTPException(status_code=400, detail="Invalid chat message roles.")
+    if not question or len(question) > 2000:
+        raise HTTPException(status_code=400, detail="Question must contain 1 to 2000 characters.")
+    thread_id = req.thread_id or str(uuid4())
+    if len(thread_id) > 200:
+        raise HTTPException(status_code=400, detail="Invalid conversation thread ID.")
+    config = {"configurable": {"thread_id": thread_id}}
+    try:
+        snapshot = sql_agent.get_state(config)
+        saved_values = snapshot.values if snapshot and snapshot.values else {}
+        initial_state = {
+            "user_question": question,
+            "retry_count": 0,
+            "execution_error": "",
+            "schema_error": "",
+            "generated_sql": "",
+            "query_results": [],
+            "result_columns": [],
+        }
+        if not saved_values.get("conversation_history"):
+            initial_state["conversation_history"] = [
+                {"role": message.role, "content": message.content}
+                for message in req.messages[:-1]
+            ][-8:]
+        result = sql_agent.invoke(initial_state, config=config)
+        return {
+            "answer": result.get("final_response", "The SQL assistant could not produce an answer."),
+            "columns": result.get("result_columns", []),
+            "rows": result.get("query_results", []),
+            "row_count": len(result.get("query_results", [])),
+            "thread_id": thread_id,
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("LangGraph SQL agent failed (%s)", type(exc).__name__)
+        if getattr(exc, "status_code", None) == 404 or type(exc).__name__ == "NotFoundError":
+            raise HTTPException(
+                status_code=503,
+                detail=f"Groq model '{GROQ_MODEL}' is unavailable to this API key. Set GROQ_MODEL in backend/.env to a model enabled for your account.",
+            )
+        message = str(exc)
+        if "SQL assistant is not configured" in message:
+            raise HTTPException(status_code=503, detail=message)
+        raise HTTPException(status_code=502, detail="The SQL assistant could not complete this request.")
+
+
 @app.post("/chat")
 async def chat(req: ChatRequest):
     system_prompt = """You are a clinical assistant specialising in diabetic foot ulcers (DFU).
@@ -465,7 +545,7 @@ Current wound analysis results from the AI model:
 
     def stream_response():
         stream = groq_client.chat.completions.create(
-            model      = "llama-3.3-70b-versatile",
+            model      = GROQ_MODEL,
             messages   = groq_messages,
             max_tokens = 1024,
             stream     = True,
